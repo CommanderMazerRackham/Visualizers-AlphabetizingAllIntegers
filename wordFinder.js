@@ -191,8 +191,21 @@ function calcWords() {
     let lowerLimit = trueTop;
     let upperLimit = trueBottom;
     while (true) {
-        const nextWord = getWordedNumber(upperLimit, true);
-        if (!nextWord) { break; }
+        // Locate the cluster nearest below the limit: largest word <= upperLimit.
+        // (This jumps efficiently across the big empty gaps in the number line.)
+        const anchor = getWordedNumber(upperLimit, true);
+        if (!anchor) { break; }
+        // Within the anchor's one-pixel bucket, display the *simplest* landmark: the
+        // smallest-coordinate (leftmost / shortest-rooted) word in that pixel. Using the
+        // largest word <= limit instead means that whenever several numbers crowd into one
+        // pixel, the visible label is whatever long compound happens to sort last but still
+        // fit (e.g. "thirty four vigintitrecentilli..." instead of "thirty"). That choice
+        // shifts every time the view moves, so a word you zoom in on appears to vanish and
+        // get replaced by longer neighbors. The leftmost word in a pixel is stable across
+        // zooms, so it stays put as you zoom into it.
+        const bucketBottom = anchor[1].minus(minCoordHeight);
+        const simplest = getWordedNumber(bucketBottom, false);
+        const nextWord = (simplest && simplest[1].lte(anchor[1])) ? simplest : anchor;
         words.unshift(nextWord);
         upperLimit = nextWord[1].minus(minCoordHeight);
         if (nextWord[1].lt(lowerLimit)) break;
