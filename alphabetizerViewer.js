@@ -41,7 +41,7 @@ function fillBackground() {
 }
 let trueTop = new Decimal(0);
 let trueBottom = new Decimal(1);
-const minPixelHeight = 2.0;
+const minPixelHeight = 1.0;
 let minCoordHeight = new Decimal(0);
 let strictness = 0.25; //0.5 seems to be good
 function calcViewDependentVars() {
@@ -77,178 +77,8 @@ function drawLeftAlignedText(text, topHeight, bottomHeight, leftMargin = 0, font
         ctx.stroke();
     }
 }
-const base = 25;
-const letters = " abcdefghilmnopqrstuvwxyz";
-const letterRank = {
-    " ": 0, "a": 1, "b": 2, "c": 3, "d": 4, "e": 5, "f": 6, "g": 7, "h": 8, "i": 9, "l": 10, 
-    "m": 11, "n": 12, "o": 13, "p": 14, "q": 15, "r": 16, "s": 17, "t": 18, "u": 19, "v": 20, 
-    "w": 21, "x": 22, "y": 23, "z": 24
-}
-const basePow = [new Decimal(1)]; 
-const tenPow = [new Decimal(1)];
-const digitDict = [[]];
-function getBasePower(position) {
-    while (basePow.length <= position) {
-        basePow.push(basePow[basePow.length - 1].div(base));
-    }
-    return basePow[position];
-}
-function getTenPower(position) {
-    while (tenPow.length <= position) {
-        tenPow.push(tenPow[tenPow.length - 1].div(10));
-    }
-    return tenPow[position];
-}
-function getDigit(letter, position) {
-    while (basePow.length <= position) {
-        digitDict.push([]);
-        for (let i = 0; i < base; i++) {
-            digitDict[digitDict.length - 1].push(getBasePower(digitDict.length - 1).times(i));
-        }
-    }
-    return digitDict[position][letterRank[letter] || 0];
-}
-function getCoord(word) {
-    let coord = new Decimal(0);
-    for (let i = 0; i < word.length; i++) {
-        coord = coord.plus(getDigit(word[i].toLowerCase(), i+1));
-    }
-    return coord;
-}
-function extendWord(wordNumber, segment) {
-    const extendedWord = wordNumber.extend(segment);
-    let newCoord = wordNumber.coord;
-    for (let i = 0; i < segment.text.length; i++) {
-        newCoord = newCoord.plus(getDigit(segment.text[i], wordNumber.numberText.length + i + 1));
-    }
-    extendedWord.coord = newCoord;
-    return extendedWord;
-}
 
-function isTooLong(word) {
-    return word.numberText.length > 300;
-}
-
-function getShortestUnfinishedWordIndex(wordPool, goingDown) {
-    let shortestWordIndex = -1;
-    let shortestWord = null;
-    
-    for (let i = 0; i < wordPool.length; i++) {
-        if (wordPool[i].isTerminated) continue;
-        
-        if (!shortestWord || 
-            wordPool[i].numberText.length < shortestWord.numberText.length ||
-            (wordPool[i].numberText.length === shortestWord.numberText.length &&
-             ((wordPool[i].coord.gt(shortestWord.coord) && goingDown) ||
-              (wordPool[i].coord.lt(shortestWord.coord) && !goingDown)))) {
-            shortestWord = wordPool[i];
-            shortestWordIndex = i;
-        }
-    }
-    
-    return shortestWordIndex;
-}
-function getClosestWord(wordPool, limit) {
-    if (wordPool.length === 0) { return null; }
-    let closestWord = wordPool[0];
-    for (let i = 1; i < wordPool.length; i++) {
-        if (wordPool[i].coord.minus(limit).abs().lt(
-        closestWord.coord.minus(limit).abs())) {
-            closestWord = wordPool[i];
-        }
-    }
-    return closestWord;
-}
-
-function isValidTextExtension(wordStr, checkStr, goingDown) {
-    for (let i = 0; i < Math.min(wordStr.length, checkStr.length); i++) {
-        if (wordStr[i] === checkStr[i]) { continue; }
-        return (letterRank[wordStr[i]] > letterRank[checkStr[i]]) == goingDown;
-    }
-    return true;
-}
-
-function getExtensions(word, closestWord, limit, goingDown) {
-    const extensions = [];
-    const agreementText = closestWord.numberText.substring(word.numberText.length);
-    const validNexts = word.getValidNexts();
-    for (let i = 0; i < validNexts.length; i++) {
-        if (isValidTextExtension(validNexts[i].text, agreementText, goingDown)) {
-            const newWord = extendWord(word, validNexts[i]);
-            if ((newWord.coord.gt(limit) && goingDown) ||
-                (newWord.coord.lt(limit) && !goingDown)) {
-                continue;
-            }
-            extensions.push(newWord);
-        }
-    }
-    return extensions;
-}
-
-function getWordedNumber(limit, goingDown = true) {
-    let wordPool = [new WordedNumber()];
-    wordPool[0].coord = new Decimal(0);
-    let searching = true;
-    let searchCount = 0;
-    while (searching && searchCount < 100) {
-        searchCount++;
-        if (wordPool.length === 0) { return null; }
-        const closestWord = getClosestWord(wordPool, limit);
-        const newWordPool = [];
-        for (let i = 0; i < wordPool.length; i++) {
-            const textIndex = Math.min(closestWord.numberText.length, wordPool[i].numberText.length);
-            if (closestWord.numberText.substring(0, textIndex) === wordPool[i].numberText.substring(0, textIndex)) {
-                newWordPool.push(wordPool[i]);
-            }
-        }
-        wordPool = newWordPool;
-        const shortestWordIndex = getShortestUnfinishedWordIndex(wordPool, goingDown);
-        // console.log("closestWord", closestWord)
-        // console.log("wordPool", wordPool)
-        // console.log("shortestWordIndex", shortestWordIndex)
-        if (shortestWordIndex === -1) { break; }
-        const shortestWord = wordPool.splice(shortestWordIndex, 1)[0];
-        // console.log("shortestWord", shortestWord)
-        const extensions = getExtensions(shortestWord, closestWord, limit, goingDown);
-        // console.log("extensions", extensions)
-        for (let i = 0; i < extensions.length; i++) {
-            wordPool.push(extensions[i]);
-        }
-        // console.log("new wordPool", wordPool)
-        searching = false;
-        for (let i = 0; i < wordPool.length; i++) {
-            if (!wordPool[i].isTerminated && !isTooLong(wordPool[i])) {
-                searching = true;
-                break;
-            }
-        }
-    }
-    // console.log("return")
-    if (wordPool.length === 0) { return null; }
-    let bestWord = wordPool[wordPool.length - 1];
-    return [bestWord.numberText, bestWord.coord, !bestWord.isTerminated];
-}
-
-const title = "Integers:"
-const drawBottom = new Decimal(1);
 let trueWords = [];
-function calcWords() {
-    trueWords = [];
-    let lowerLimit = trueTop;
-    let upperLimit = trueBottom;
-    while (true) {
-        const nextWord = getWordedNumber(upperLimit, true);
-        if (!nextWord) { break; }
-        trueWords.unshift(nextWord);
-        upperLimit = nextWord[1].minus(minCoordHeight);
-        if (nextWord[1].lt(lowerLimit)) break;
-    }
-    trueWords.unshift([title, new Decimal(0), false]);
-    lastWord = getWordedNumber(trueBottom, false);
-    if (lastWord) { trueWords.push(lastWord); }
-    // console.log("words: ", trueWords.map(w => "-" + w[0].substring(0, 30) + " @ " + w[1].toString().substring(0, 30)).join(",\n"));
-
-}
 
 function draw() {
     fillBackground();
@@ -290,7 +120,7 @@ function zoom(lowerLimit, upperLimit, recordZoom = true) {
     }
     normalizeBounds();
     calcViewDependentVars();
-    calcWords();
+    trueWords = calcWords();
     draw();
 }
 function pixelToCoord(pixelY) {
