@@ -54,166 +54,171 @@ function isTooLong(word) {
     return word.numberText.length > 300;
 }
 
-function getShortestUnfinishedWordIndex(wordPool, goingDown) {
-    let shortestWordIndex = -1;
-    let shortestWord = null;
-    
-    for (let i = 0; i < wordPool.length; i++) {
-        if (wordPool[i].isTerminated) continue;
-        
-        if (!shortestWord || 
-            wordPool[i].numberText.length < shortestWord.numberText.length ||
-            (wordPool[i].numberText.length === shortestWord.numberText.length &&
-             ((wordPool[i].coord.gt(shortestWord.coord) && goingDown) ||
-              (wordPool[i].coord.lt(shortestWord.coord) && !goingDown)))) {
-            shortestWord = wordPool[i];
-            shortestWordIndex = i;
-        }
+// Coordinate ordering of two candidate continuations appended at the SAME position. Every child
+// of a node appends its segment text starting at the same place, and appended letters contribute
+// in positional (base-25) order, so a child's coordinate is ordered purely by its segment text:
+// compare letter ranks left to right, and on a shared prefix the shorter text is smaller (it adds
+// fewer non-negative digits). Lets the greedy descents pick the extreme child without building and
+// comparing every child's full coordinate.
+function cmpSegmentText(a, b) {
+    const n = Math.min(a.length, b.length);
+    for (let i = 0; i < n; i++) {
+        const d = (letterRank[a[i]] || 0) - (letterRank[b[i]] || 0);
+        if (d !== 0) { return d; }
     }
-    
-    return shortestWordIndex;
-}
-function getClosestWord(wordPool, limit, goingDown) {
-    if (wordPool.length === 0) { return null; }
-    // Prefer words on the target side of the limit (<= when going down, >= when going up)
-    // and, among those, the one nearest the limit. A pure absolute-distance pick would
-    // commit the search to a branch on the wrong side of the limit that can never reach it
-    // (e.g. going up it would lock onto a word just below the limit and dead-end).
-    let onSide = null;
-    for (let i = 0; i < wordPool.length; i++) {
-        const w = wordPool[i];
-        const isOnSide = goingDown ? w.coord.lte(limit) : w.coord.gte(limit);
-        if (!isOnSide) { continue; }
-        if (!onSide ||
-            (goingDown ? w.coord.gt(onSide.coord) : w.coord.lt(onSide.coord))) {
-            onSide = w;
-        }
-    }
-    if (onSide) { return onSide; }
-    // Nothing on the target side yet: expand the word nearest the limit so the search can
-    // keep climbing (going up) or descending (going down) toward it.
-    let closestWord = wordPool[0];
-    for (let i = 1; i < wordPool.length; i++) {
-        if (wordPool[i].coord.minus(limit).abs().lt(
-        closestWord.coord.minus(limit).abs())) {
-            closestWord = wordPool[i];
-        }
-    }
-    return closestWord;
+    return a.length - b.length;
 }
 
-function isValidTextExtension(wordStr, checkStr, goingDown) {
-    for (let i = 0; i < Math.min(wordStr.length, checkStr.length); i++) {
-        if (wordStr[i] === checkStr[i]) { continue; }
-        return (letterRank[wordStr[i]] > letterRank[checkStr[i]]) == goingDown;
+// Largest coordinate any word in this prefix's subtree can reach. Appending letters only ever
+// increases a word's coordinate, and the highest-order place dominates (base-25, positional),
+// so greedily taking the highest-coordinate child each step walks the maximal branch. After a
+// few dozen steps the unexplored tail is at most getBasePower(textLength), which is negligible,
+// giving a TIGHT upper bound. (The naive bound coord + getBasePower(textLength) at the current
+// node is correct but far too loose: a subtree whose words all fall just short of the limit
+// would not be pruned, so the search would explore it all the way down -- exponentially.)
+function maxReachable(word) {
+    let cur = word;
+    for (let steps = 0; steps < 24 && !cur.isTerminated && !isTooLong(cur); steps++) {
+        const nexts = cur.getValidNexts();
+        if (nexts.length === 0) { break; }
+        let biggest = nexts[0];
+        for (let i = 1; i < nexts.length; i++) {
+            if (cmpSegmentText(nexts[i].text, biggest.text) > 0) { biggest = nexts[i]; }
+        }
+        cur = extendWord(cur, biggest);
     }
-    return true;
+    return cur.coord.plus(getBasePower(cur.numberText.length));
 }
 
-function getExtensions(word, closestWord, limit, goingDown) {
-    const extensions = [];
-    const agreementText = closestWord.numberText.substring(word.numberText.length);
-    const validNexts = word.getValidNexts();
-    for (let i = 0; i < validNexts.length; i++) {
-        if (isValidTextExtension(validNexts[i].text, agreementText, goingDown)) {
-            const newWord = extendWord(word, validNexts[i]);
-            // Appending segments only ever increases a word's coordinate, so a prefix is a
-            // lower bound on everything it can become. Going down, any word already past the
-            // limit (and all of its completions) overshoots, so drop it. Going up, we must
-            // keep unterminated words below the limit since they can still grow past it;
-            // only a finished word that falls short is useless.
-            if (goingDown) {
-                if (newWord.coord.gt(limit)) continue;
-            } else if (newWord.isTerminated && newWord.coord.lt(limit)) {
-                continue;
+// Smallest terminated word in this prefix's subtree. Used as a fast path: once a subtree lies
+// entirely at/above the limit, its smallest word is the answer for that whole subtree, so there
+// is no need to enumerate the rest of it.
+//
+// This CANNOT be a plain greedy descent. Appending the smallest segment is usually to nest a
+// power deeper ("billion" -> "billibillion" -> ...), and because the new power's first letter
+// beats the terminating "on", each nesting yields a STRICTLY smaller coordinate. So the smallest
+// word is the most deeply nested name that still fits within isTooLong -- a greedy descent would
+// nest forever and run off the length cap without ever terminating. Instead this is a smallest-
+// first depth-first search that backtracks: at the length cap the over-long branch dies and we
+// fall back to the next-smallest segment (terminating), which gives exactly the deepest-fitting
+// word. `best`-bound pruning keeps it cheap: once a word is found, any subtree whose floor
+// coordinate already meets or exceeds it is skipped, so only the single winning descent and a
+// few rejected siblings are ever explored.
+function minReachableWord(word) {
+    let best = null;
+    function dfs(w) {
+        if (best && w.coord.gte(best.coord)) { return; } // can't contain anything smaller
+        if (w.isTerminated) { best = w; return; }        // reachable only if < best, so it wins
+        if (isTooLong(w)) { return; }
+        const segs = w.getValidNexts().slice();
+        segs.sort((a, b) => cmpSegmentText(a.text, b.text)); // smallest coordinate first
+        for (let i = 0; i < segs.length; i++) { dfs(extendWord(w, segs[i])); }
+    }
+    dfs(word);
+    return best;
+}
+
+// Branch-and-bound over the word tree. goingDown=true finds the LATEST word <= limit
+// (predecessor); goingDown=false finds the EARLIEST word >= limit (successor). Returns the
+// matching WordedNumber, or null if none exists / the answer is longer than isTooLong allows.
+//
+// The earlier greedy search committed to a single prefix branch and capped its iterations, so
+// it missed deep words -- e.g. searching up from just above "thirty" it returned "three"
+// instead of "thirty billion...". This explores every branch that could contain the answer but
+// prunes whole subtrees using the coordinate bounds: a subtree's words all lie in
+// [coord, maxReachable]. Only subtrees that actually straddle the limit get recursed into, so
+// the work stays proportional to the answer's length rather than blowing up.
+function searchWord(limit, goingDown) {
+    let best = null;
+    function consider(word) {
+        const onSide = goingDown ? word.coord.lte(limit) : word.coord.gte(limit);
+        if (onSide && (!best ||
+            (goingDown ? word.coord.gt(best.coord) : word.coord.lt(best.coord)))) {
+            best = word;
+        }
+    }
+    function recurse(word) {
+        if (isTooLong(word)) { return; }
+        if (word.isTerminated) { consider(word); return; }
+        const low = word.coord; // no word in this subtree is below this
+        // Loose upper bound, cheap to compute: a subtree of a prefix of text-length L can add at
+        // most getBasePower(L). Use it to prune far-away subtrees instantly; only fall back to
+        // the expensive tight bound (maxReachable) for subtrees close to the limit, which is also
+        // exactly where the tight bound is needed to avoid exploring dead subtrees deeply.
+        const looseHigh = low.plus(getBasePower(word.numberText.length));
+        if (goingDown) {
+            if (low.gt(limit)) { return; }                  // whole subtree overshoots the limit
+            if (best && looseHigh.lte(best.coord)) { return; }          // cheaply can't beat best
+            if (best && maxReachable(word).lte(best.coord)) { return; } // tightly can't beat best
+        } else {
+            if (best && low.gte(best.coord)) { return; }    // can't beat the current best
+            if (low.gte(limit)) {                           // whole subtree is >= limit:
+                const m = minReachableWord(word);           // its smallest word is the answer here
+                if (m) { consider(m); }
+                return;
             }
-            extensions.push(newWord);
+            if (looseHigh.lt(limit)) { return; }            // cheaply falls short
+            if (maxReachable(word).lt(limit)) { return; }   // tightly falls short
+        }
+        const nexts = word.getValidNexts();
+        const children = [];
+        for (let i = 0; i < nexts.length; i++) { children.push(extendWord(word, nexts[i])); }
+        children.sort((a, b) => a.coord.cmp(b.coord));
+        // Explore toward the limit first (largest-coord first going down, smallest first going
+        // up) so `best` tightens early and prunes the rest.
+        if (goingDown) {
+            for (let i = children.length - 1; i >= 0; i--) { recurse(children[i]); }
+        } else {
+            for (let i = 0; i < children.length; i++) { recurse(children[i]); }
         }
     }
-    return extensions;
+    const start = new WordedNumber();
+    start.coord = new Decimal(0);
+    recurse(start);
+    return best;
 }
 
 function getWordedNumber(limit, goingDown = true) {
-    let wordPool = [new WordedNumber()];
-    wordPool[0].coord = new Decimal(0);
-    let searching = true;
-    let searchCount = 0;
-    while (searching && searchCount < 100) {
-        searchCount++;
-        if (wordPool.length === 0) { return null; }
-        const closestWord = getClosestWord(wordPool, limit, goingDown);
-        const newWordPool = [];
-        for (let i = 0; i < wordPool.length; i++) {
-            const textIndex = Math.min(closestWord.numberText.length, wordPool[i].numberText.length);
-            if (closestWord.numberText.substring(0, textIndex) === wordPool[i].numberText.substring(0, textIndex)) {
-                newWordPool.push(wordPool[i]);
-            }
-        }
-        wordPool = newWordPool;
-        const shortestWordIndex = getShortestUnfinishedWordIndex(wordPool, goingDown);
-        // console.log("closestWord", closestWord)
-        // console.log("wordPool", wordPool)
-        // console.log("shortestWordIndex", shortestWordIndex)
-        if (shortestWordIndex === -1) { break; }
-        const shortestWord = wordPool.splice(shortestWordIndex, 1)[0];
-        // console.log("shortestWord", shortestWord)
-        const extensions = getExtensions(shortestWord, closestWord, limit, goingDown);
-        // console.log("extensions", extensions)
-        for (let i = 0; i < extensions.length; i++) {
-            wordPool.push(extensions[i]);
-        }
-        // console.log("new wordPool", wordPool)
-        searching = false;
-        for (let i = 0; i < wordPool.length; i++) {
-            if (!wordPool[i].isTerminated && !isTooLong(wordPool[i])) {
-                searching = true;
-                break;
-            }
-        }
-    }
-    // console.log("return")
-    if (wordPool.length === 0) { return null; }
-    // Pick the surviving word nearest the limit on the correct side; if none reached the
-    // target side, there is no word past the limit in that direction, so report none.
-    const bestWord = getClosestWord(wordPool, limit, goingDown);
-    if ((goingDown && bestWord.coord.gt(limit)) ||
-        (!goingDown && bestWord.coord.lt(limit))) {
-        return null;
-    }
-    return [bestWord.numberText, bestWord.coord, !bestWord.isTerminated];
+    const best = searchWord(limit, goingDown);
+    if (!best) { return null; }
+    return [best.numberText, best.coord, !best.isTerminated];
 }
 
 const title = "Integers:"
 const drawBottom = new Decimal(1);
+const HALF = new Decimal(0.5);
+
+// Smallest power-of-two-sized cell that is still at least one pixel (minCoordHeight) tall.
+// This is the spatial grid the visible words are bucketed into. Two properties matter:
+//  - It is anchored to coordinate 0, NOT to the current view, so panning never changes
+//    which words appear (a word "owns" a fixed slot on the number line).
+//  - Its size is always a power of two, so when you zoom in the cells split cleanly in
+//    half and nest inside the old ones. A word shown at one zoom level is therefore still
+//    shown as you zoom into it -- it never vanishes and gets replaced by neighbors.
+// Powers of two (rather than powers of the base) keep the cells close to one pixel, so the
+// display stays as dense as before instead of thinning out.
+function getCellSize(minHeight) {
+    let cell = new Decimal(1);
+    while (cell.times(HALF).gte(minHeight)) { cell = cell.times(HALF); }
+    return cell;
+}
 
 function calcWords() {
     const words = [];
-    let lowerLimit = trueTop;
-    let upperLimit = trueBottom;
-    while (true) {
-        // Locate the cluster nearest below the limit: largest word <= upperLimit.
-        // (This jumps efficiently across the big empty gaps in the number line.)
-        const anchor = getWordedNumber(upperLimit, true);
-        if (!anchor) { break; }
-        // Within the anchor's one-pixel bucket, display the *simplest* landmark: the
-        // smallest-coordinate (leftmost / shortest-rooted) word in that pixel. Using the
-        // largest word <= limit instead means that whenever several numbers crowd into one
-        // pixel, the visible label is whatever long compound happens to sort last but still
-        // fit (e.g. "thirty four vigintitrecentilli..." instead of "thirty"). That choice
-        // shifts every time the view moves, so a word you zoom in on appears to vanish and
-        // get replaced by longer neighbors. The leftmost word in a pixel is stable across
-        // zooms, so it stays put as you zoom into it.
-        const bucketBottom = anchor[1].minus(minCoordHeight);
-        const simplest = getWordedNumber(bucketBottom, false);
-        const nextWord = (simplest && simplest[1].lte(anchor[1])) ? simplest : anchor;
-        words.unshift(nextWord);
-        upperLimit = nextWord[1].minus(minCoordHeight);
-        if (nextWord[1].lt(lowerLimit)) break;
+    const cellSize = getCellSize(minCoordHeight);
+    // Walk the visible range from the top down. In each grid cell that contains any words,
+    // show the EARLIEST one (smallest coordinate = first alphabetically). getWordedNumber
+    // up-search jumps straight to the next word at/after a position, so empty cells (the big
+    // gaps in the number line) are skipped for free.
+    let pos = trueTop.div(cellSize).floor().times(cellSize); // grid line at/above the top edge
+    let guard = 0;
+    while (guard++ < 200000) {
+        const word = getWordedNumber(pos, false); // earliest word with coord >= pos
+        if (!word) { break; }
+        words.push(word);
+        if (word[1].gt(trueBottom)) { break; } // first word past the bottom edge anchors the draw, then stop
+        pos = word[1].div(cellSize).floor().plus(1).times(cellSize); // jump to the cell after this word
     }
     words.unshift([title, new Decimal(0), false]);
-    lastWord = getWordedNumber(trueBottom, false);
-    if (lastWord) { words.push(lastWord); }
-    // console.log("words: ", trueWords.map(w => "-" + w[0].substring(0, 30) + " @ " + w[1].toString().substring(0, 30)).join(",\n"));
-
     return words;
 }
