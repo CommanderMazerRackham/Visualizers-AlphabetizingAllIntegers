@@ -1,0 +1,5 @@
+node_modules/
+.bench/
+__pycache__/
+tmpclaude-*
+.claude/worktrees/

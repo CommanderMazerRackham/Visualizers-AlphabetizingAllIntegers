@@ -50,8 +50,25 @@ function extendWord(wordNumber, segment) {
     return extendedWord;
 }
 
+// Hard ceiling on search depth. This is NOT the real stopping rule anymore -- the real rule is the
+// display resolution (subPixel below): we stop refining once a subtree is smaller than a pixel. But
+// we still need a ceiling so the search can never run past the arithmetic precision we actually have.
+// That ceiling tracks the canvas width (which also sets Decimal precision) and is pushed in by the
+// viewer via setMaxWordChars(); it defaults high so Node/bench use without the viewer still works.
+let maxWordChars = 1000;
+function setMaxWordChars(n) { maxWordChars = n; }
 function isTooLong(word) {
-    return word.numberText.length > 300;
+    return word.numberText.length > maxWordChars;
+}
+
+// A subtree is "sub-pixel" when everything inside it lies within one screen pixel (minCoordHeight) of
+// its floor coordinate, so descending deeper cannot change what's drawn. getBasePower(textLength) is
+// a cheap, tight-enough upper bound on a subtree's vertical span (appending letters adds at most
+// ~getBasePower(len)). This is the dynamic, resolution-derived depth cap that replaces the old fixed
+// nesting limit: zoom out and a whole word is sub-pixel (stop early, short readable name); zoom in
+// and the cap deepens so more nesting resolves.
+function subPixel(node) {
+    return getBasePower(node.numberText.length).lt(minCoordHeight);
 }
 
 // Coordinate ordering of two candidate continuations appended at the SAME position. Every child
@@ -186,39 +203,172 @@ function getWordedNumber(limit, goingDown = true) {
 
 const title = "Integers:"
 const drawBottom = new Decimal(1);
-const HALF = new Decimal(0.5);
 
-// Smallest power-of-two-sized cell that is still at least one pixel (minCoordHeight) tall.
-// This is the spatial grid the visible words are bucketed into. Two properties matter:
-//  - It is anchored to coordinate 0, NOT to the current view, so panning never changes
-//    which words appear (a word "owns" a fixed slot on the number line).
-//  - Its size is always a power of two, so when you zoom in the cells split cleanly in
-//    half and nest inside the old ones. A word shown at one zoom level is therefore still
-//    shown as you zoom into it -- it never vanishes and gets replaced by neighbors.
-// Powers of two (rather than powers of the base) keep the cells close to one pixel, so the
-// display stays as dense as before instead of thinning out.
-function getCellSize(minHeight) {
-    let cell = new Decimal(1);
-    while (cell.times(HALF).gte(minHeight)) { cell = cell.times(HALF); }
-    return cell;
+// The word to draw at the very TOP of the view. draw() draws each word from its own coordinate
+// DOWN to the next word's coordinate, so the band that contains the top edge is owned by the
+// largest-coordinate displayed word whose coord <= trueTop. That word's coord can be far above the
+// screen (its band spilling down into the view): e.g. at full view "one" owns the whole empty gap
+// from one's coord down to "seven". So the top word is a PREDECESSOR by band, NOT "earliest word
+// in the whole tree" (that returns "eight" and sends collectBelow off to the wrong region -- the
+// bug behind "zoom into the top of seven goes haywire").
+//
+// We find it by a directed descent (no backtracking, no slow predecessor branch-and-bound). At each
+// node take the largest-coordinate child whose floor is <= limit. The trie's child coordinate ranges
+// are disjoint and ordered, so that child is either the one straddling the edge (descend into it) or,
+// if its whole subtree is below the edge, the last subtree before an empty gap -- and the edge's band
+// is owned by that subtree's floor word (its earliestWord). We also stop once a subtree is sub-pixel,
+// so a word like "seven" stays anchored and merely grows/refines as you zoom instead of flickering
+// through the dense nested names just below it. Returns null when the edge is above the first word's
+// floor (e.g. the full view), so calcWords just starts the downward walk at the edge.
+function findTopWord(limit) {
+    let node = new WordedNumber();
+    node.coord = new Decimal(0);
+    let guard = 0;
+    while (guard++ < 5000) {
+        if (isTooLong(node) || node.isTerminated || subPixel(node)) { break; }
+        const nexts = node.getValidNexts();
+        let pick = null; // largest-coordinate child whose floor is still at/above the edge
+        for (let i = 0; i < nexts.length; i++) {
+            const child = extendWord(node, nexts[i]);
+            if (child.coord.lte(limit) && (!pick || child.coord.gt(pick.coord))) { pick = child; }
+        }
+        if (!pick) { break; }                          // no child at/below the edge
+        node = pick;
+        if (maxReachable(pick).lte(limit)) { break; }  // pick is the last subtree before a gap: it owns the edge
+        // else pick straddles the edge -> keep descending into it
+    }
+    const w = earliestWord(node); // floor word of the owning region, resolved to the pixel
+    if (!w || w.coord.gt(limit)) { return null; } // edge is above the first word -> no top word
+    return [w.numberText, w.coord, !w.isTerminated];
 }
 
+// The alphabetically EARLIEST name to draw for a subtree, resolved only as deep as the screen can
+// honestly show. Alphabetically-earliest = smallest coordinate = the subtree FLOOR, which is the
+// limit of nesting the smallest segment forever (each extra -illi- is strictly smaller). We can't
+// and needn't nest forever: follow the smallest-coordinate child until the remaining subtree is
+// sub-pixel (or we hit the precision ceiling), THEN close the prefix into a valid complete name. The
+// closing word sits within one pixel of the true floor, so it is the earliest name distinguishable
+// at this zoom. Zooming in deepens the cap, so the name gains nesting (refines) rather than jumping
+// to a different number -- this is the fix for "the word keeps changing when I zoom into its top".
+//
+// NOTE the smallest-coordinate child is the one whose segment text is smallest (cmpSegmentText); for
+// a power that is powerPseudoStart (empty text -> nest deeper), so this descent naturally walks into
+// the nested -illi- names, exactly the genuinely-earliest direction.
+function earliestWord(node) {
+    let w = node;
+    let guard = 0;
+    while (!w.isTerminated && !subPixel(w) && !isTooLong(w) && guard++ < 5000) {
+        const nexts = w.getValidNexts();
+        if (nexts.length === 0) { break; }
+        let smallest = nexts[0];
+        for (let i = 1; i < nexts.length; i++) {
+            if (cmpSegmentText(nexts[i].text, smallest.text) < 0) { smallest = nexts[i]; }
+        }
+        w = extendWord(w, smallest);
+    }
+    return shallowWord(w); // close the (now sub-pixel) prefix into a valid complete name
+}
+
+// Close a prefix into a valid complete word as soon as possible (no backtracking). This is ONLY the
+// final "terminate the number" step for earliestWord, called once the prefix is already sub-pixel --
+// so the exact completion is within a pixel of the floor and any valid ending is faithful. It is NOT
+// a stand-alone representative: used directly on a non-sub-pixel node it would return a too-shallow
+// (alphabetically-too-late) word and misrepresent the band. We bias toward ending the number
+// (integerEnd, then coeff/power enders) and otherwise take the shortest non-nesting segment.
+function shallowWord(node) {
+    let w = node;
+    let guard = 0;
+    while (!w.isTerminated && guard++ < 400) {
+        const nexts = w.getValidNexts();
+        if (nexts.length === 0) { break; }
+        let pick = null;
+        for (let i = 0; i < nexts.length; i++) { if (nexts[i].id === 'integerEnd') { pick = nexts[i]; break; } }
+        if (!pick) {
+            for (let i = 0; i < nexts.length; i++) {
+                const id = nexts[i].id;
+                if (id === 'coeffEnd' || id === 'powerEnd' || id === 'powerPseudoEnd') { pick = nexts[i]; break; }
+            }
+        }
+        if (!pick) {
+            for (let i = 0; i < nexts.length; i++) {
+                if (nexts[i].id === 'powerPseudoStart') { continue; } // avoid deeper nesting
+                if (!pick || nexts[i].text.length < pick.text.length) { pick = nexts[i]; }
+            }
+        }
+        if (!pick) { pick = nexts[0]; }
+        w = extendWord(w, pick);
+    }
+    return w;
+}
+
+// Emit the displayed words at/below startCoord, top to bottom, in a SINGLE in-order descent of
+// the word tree -- no per-word branch-and-bound restart from the root (that was the old hot path:
+// one full searchWord per visible word, ~20k word-objects each => ~80k per frame for ~4 words).
+//
+// The tree is a trie of number-name prefixes. A prefix's coordinate is the SMALLEST coordinate in
+// its subtree, and appending letters only increases the coordinate, so visiting a node before its
+// children -- children ordered by coordinate -- yields complete words in strictly ascending
+// coordinate order (an in-order walk). We subsample that walk to one word per pixel and prune two
+// ways so only on-screen, pixel-sized subtrees are ever touched:
+//   * hi < need  -> the whole subtree lies above the next word we still need: skip it.
+//   * lo > trueBottom -> past the bottom edge: take one word to anchor the last band, then stop.
+//   * (hi - lo) < minCoordHeight -> the whole subtree is thinner than a pixel: collapse it to its
+//     smallest complete word (its readable representative) instead of descending into the dense
+//     nest of -illi- names crammed inside it.
+// lo = node.coord (subtree floor); hi = maxReachable(node) (tight subtree ceiling).
+function collectBelow(startCoord, out) {
+    const root = new WordedNumber();
+    root.coord = new Decimal(0);
+    let lastCoord = startCoord.minus(minCoordHeight); // first emitted word may be >= startCoord
+    let stop = false;
+    function dfs(node) {
+        if (stop || isTooLong(node)) { return; }
+        const lo = node.coord;
+        const need = lastCoord.plus(minCoordHeight); // next word must be at least a pixel down
+        const hi = maxReachable(node);
+        if (hi.lt(need)) { return; } // entire subtree is above the next word we need
+        if (node.isTerminated) {
+            if (lo.gte(need)) {
+                out.push([node.numberText, lo, false]);
+                lastCoord = lo;
+                if (lo.gt(trueBottom)) { stop = true; } // first word past the bottom anchors, then stop
+            }
+            return;
+        }
+        if (hi.minus(lo).lt(minCoordHeight)) { // subtree thinner than a pixel: collapse it
+            const rep = earliestWord(node); // genuinely earliest name in this sub-pixel band
+            if (rep && rep.coord.gte(need)) {
+                out.push([rep.numberText, rep.coord, false]);
+                lastCoord = rep.coord;
+                if (rep.coord.gt(trueBottom)) { stop = true; }
+            }
+            return;
+        }
+        const nexts = node.getValidNexts();
+        const children = [];
+        for (let i = 0; i < nexts.length; i++) { children.push(extendWord(node, nexts[i])); }
+        children.sort((a, b) => a.coord.cmp(b.coord)); // ascending coordinate = in-order
+        for (let i = 0; i < children.length && !stop; i++) { dfs(children[i]); }
+    }
+    dfs(root);
+}
+
+// Build the visible word list, top to bottom. The first entry is the straddling top word (see
+// findTopWord) so the word you zoomed into stays anchored and grows; everything below it comes
+// from collectBelow's single in-order descent. Between two displayed words there may be infinitely
+// many others (the nested -illi- names pile up densely), but they're sub-pixel and would just
+// overdraw, so collapsing/ignoring them is correct.
 function calcWords() {
     const words = [];
-    const cellSize = getCellSize(minCoordHeight);
-    // Walk the visible range from the top down. In each grid cell that contains any words,
-    // show the EARLIEST one (smallest coordinate = first alphabetically). getWordedNumber
-    // up-search jumps straight to the next word at/after a position, so empty cells (the big
-    // gaps in the number line) are skipped for free.
-    let pos = trueTop.div(cellSize).floor().times(cellSize); // grid line at/above the top edge
-    let guard = 0;
-    while (guard++ < 200000) {
-        const word = getWordedNumber(pos, false); // earliest word with coord >= pos
-        if (!word) { break; }
-        words.push(word);
-        if (word[1].gt(trueBottom)) { break; } // first word past the bottom edge anchors the draw, then stop
-        pos = word[1].div(cellSize).floor().plus(1).times(cellSize); // jump to the cell after this word
+    const top = findTopWord(trueTop); // shallowest word whose band straddles the top edge
+    let startCoord;
+    if (top) {
+        words.push(top);
+        startCoord = top[1].plus(minCoordHeight);
+    } else {
+        startCoord = trueTop; // no straddling word (e.g. full view): start the walk at the edge
     }
+    collectBelow(startCoord, words);
     words.unshift([title, new Decimal(0), false]);
     return words;
 }

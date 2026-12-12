@@ -2,6 +2,7 @@ const canvas = document.getElementById('alphabetizerCanvas');
 const txtColor = "#FF8C28";
 const bkgColor = "#0C0C0C";
 const grdColor = "#AAAAAA";
+const lineColor = "#8B4000"; // dark orange: bounds the top/bottom of each drawn word
 document.body.style.margin = '0';
 document.body.style.padding = '0';
 document.body.style.overflow = 'hidden';
@@ -47,7 +48,15 @@ let strictness = 0.25; //0.5 seems to be good
 function calcViewDependentVars() {
     const denominator = trueBottom.minus(trueTop);
     minCoordHeight = denominator.times(minPixelHeight).div(canvas.height);
-    Decimal.set({ precision: Math.ceil(strictness * canvas.width / minPixelHeight) });
+    // Precision (decimal digits) and search depth both scale with the canvas WIDTH: a wider canvas
+    // fits a longer name and warrants more arithmetic precision to place it. The search-depth cap
+    // (max name length) follows precision: each name character is ~1 base-25 place ~= log10(25)
+    // ~= 1.4 decimal digits, so maxWordChars = precision / 1.4 is the longest name our digits can
+    // actually distinguish. (The real stopping rule is still resolution -- subPixel -- this is only
+    // the ceiling that keeps the search inside the precision we have.)
+    const precision = Math.ceil(strictness * canvas.width / minPixelHeight);
+    Decimal.set({ precision });
+    setMaxWordChars(Math.ceil(precision / 1.4));
 }
 const fontScale = 1.15;
 function drawLeftAlignedText(text, topHeight, bottomHeight, leftMargin = 0, fontFamily = "monospace", color = txtColor, drawLine = false) {
@@ -68,14 +77,15 @@ function drawLeftAlignedText(text, topHeight, bottomHeight, leftMargin = 0, font
     ctx.fillStyle = color;
     ctx.fillText(text, leftMargin, topPixel);
     ctx.shadowBlur = 0;
-    if (drawLine) {
-        ctx.strokeStyle = color;
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(0, topPixel);
-        ctx.lineTo(canvas.width, topPixel);
-        ctx.stroke();
-    }
+    // Dark orange lines bounding the top and bottom of the drawn word's band.
+    ctx.strokeStyle = lineColor;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, topPixel);
+    ctx.lineTo(canvas.width, topPixel);
+    ctx.moveTo(0, bottomPixel);
+    ctx.lineTo(canvas.width, bottomPixel);
+    ctx.stroke();
 }
 
 let trueWords = [];
@@ -92,11 +102,14 @@ function draw() {
     }
 }
 
-// Update canvas size when window is resized
+// Update canvas size when window is resized. Width is left alone once the user has pinned a custom
+// width via the width control (see below), so resizing the window doesn't clobber their precision.
+let widthLocked = false;
 window.addEventListener('resize', () => {
-    canvas.width = window.innerWidth;
+    if (!widthLocked) { canvas.width = window.innerWidth; }
     canvas.height = window.innerHeight;
     calcViewDependentVars();
+    trueWords = calcWords();
     draw();
 });
 
@@ -207,3 +220,26 @@ const histZoomBottom = [startBottom];
 calcViewDependentVars();
 draw();
 zoom(startTop, startBottom);
+
+// Editable canvas width (top-left overlay). Width drives Decimal precision and the search-depth
+// ceiling (see calcViewDependentVars), so this is a live knob on how deep names may resolve. Setting
+// it pins the width so window resizes won't override it.
+const widthInput = document.createElement('input');
+widthInput.type = 'number';
+widthInput.min = '100';
+widthInput.step = '10';
+widthInput.value = canvas.width;
+widthInput.title = 'canvas width (px) - controls precision and search depth';
+widthInput.style.cssText = 'position:fixed;top:6px;left:6px;width:80px;z-index:10;' +
+    'background:#1a1a1a;color:' + txtColor + ';border:1px solid ' + lineColor + ';' +
+    'padding:2px 4px;font:12px monospace;';
+document.body.appendChild(widthInput);
+widthInput.addEventListener('change', () => {
+    const w = parseInt(widthInput.value, 10);
+    if (!Number.isFinite(w) || w < 100) { widthInput.value = canvas.width; return; }
+    widthLocked = true;
+    canvas.width = w;
+    calcViewDependentVars();
+    trueWords = calcWords();
+    draw();
+});
